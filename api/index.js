@@ -3,12 +3,16 @@ dotenv.config();
 import express from "express";
 import axios from "axios";
 import helmet from "helmet";
-import rateLimit from "express-rate-limit";
+import { ipKeyGenerator } from "express-rate-limit";
+import { lazyRateLimit } from "./lib/lazyRateLimit.js";
 
 import appendToSheet from "./services/googleSheets.js";
 import sendEmails from "./services/sendEmail.js";
 import appendPopupLead from "./services/popupGoogleSheets.js";
 import sendPopupEmail from "./services/sendPopUpEmail.js";
+import eventRegistrationRouter from "./routes/eventRegistration.js";
+import verifyTurnstile from "../middleware/verifyTurnstile.js";
+import { getClientIp } from "./lib/clientIp.js";
 
 const app = express();
 
@@ -18,18 +22,23 @@ const app = express();
 const allowedOrigins = [
   "https://lively-rabanadas-5f4f57.netlify.app",
   "https://strynder.com",
+  "https://www.strynder.com",
 ];
 
-if (process.env.NODE_ENV !== "production") {
-  allowedOrigins.push("http://localhost:5173");
-}
+// Local frontend can reach local and preview backends, never production.
+// Checked per request so it works on Workers, where env values arrive with the request.
+const isLocalOriginAllowed = () =>
+  process.env.NODE_ENV !== "production" || process.env.VERCEL_ENV === "preview";
 
-// Manual CORS middleware — handles both preflight (OPTIONS) and regular requests
 app.use((req, res, next) => {
   const origin = req.headers.origin;
 
-  // If the request origin is in our allowed list, echo it back
-  if (origin && allowedOrigins.includes(origin)) {
+  const isAllowed =
+    origin &&
+    (allowedOrigins.includes(origin) ||
+      (origin === "http://localhost:5173" && isLocalOriginAllowed()));
+
+  if (isAllowed) {
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Access-Control-Allow-Credentials", "true");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
@@ -50,10 +59,13 @@ app.use((req, res, next) => {
 app.use(helmet());
 app.use(express.json({ limit: "1mb" }));
 
+// Event registration has its own per-client rate limit, so it is mounted before the general limiter.
+app.use(eventRegistrationRouter);
+
 // =========================
 // RATE LIMITING
 // =========================
-const generalLimiter = rateLimit({
+const generalLimiter = lazyRateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
   max: 100,
   standardHeaders: true,
@@ -62,9 +74,11 @@ const generalLimiter = rateLimit({
     success: false,
     message: "Too many requests. Please try again later.",
   },
+  keyGenerator: (req) => ipKeyGenerator(getClientIp(req)),
+  validate: { xForwardedForHeader: false },
 });
 
-const inquiryLimiter = rateLimit({
+const inquiryLimiter = lazyRateLimit({
   windowMs: 15 * 60 * 1000,
   max: 10,
   standardHeaders: true,
@@ -73,6 +87,8 @@ const inquiryLimiter = rateLimit({
     success: false,
     message: "Too many inquiries. Please try again later.",
   },
+  keyGenerator: (req) => ipKeyGenerator(getClientIp(req)),
+  validate: { xForwardedForHeader: false },
 });
 
 app.use(generalLimiter);
@@ -96,7 +112,7 @@ app.get("/", (req, res) => {
 // -------------------------
 // NEWSLETTER SUBSCRIBE
 // -------------------------
-app.post("/subscribe", async (req, res) => {
+app.post("/subscribe", verifyTurnstile, async (req, res) => {
   const { email } = req.body;
 
   if (!email) {
@@ -133,6 +149,7 @@ app.post("/subscribe", async (req, res) => {
       {
         headers: {
           Authorization: `apikey ${API_KEY}`,
+          adapter: "fetch",
         },
       }
     );
@@ -165,7 +182,7 @@ app.post("/subscribe", async (req, res) => {
 // -------------------------
 // PROJECT INQUIRY
 // -------------------------
-app.post("/submit-inquiry", inquiryLimiter, async (req, res) => {
+app.post("/submit-inquiry", inquiryLimiter, verifyTurnstile, async (req, res) => {
   try {
     const {
       fullName,
@@ -234,7 +251,7 @@ app.post("/submit-inquiry", inquiryLimiter, async (req, res) => {
 // -------------------------
 // POPUP LEAD
 // -------------------------
-app.post("/popup-lead", inquiryLimiter, async (req, res) => {
+app.post("/popup-lead", inquiryLimiter, verifyTurnstile, async (req, res) => {
   try {
     const { fullName, email, businessStage } = req.body;
 
@@ -283,7 +300,8 @@ console.log("ADMIN_EMAIL:", process.env.ADMIN_EMAIL);
 const PORT = process.env.PORT || 3000;
 
 // Only bind to a port when running locally — Vercel manages the HTTP layer
-if (!process.env.VERCEL) {
+const isWorkers = globalThis.navigator?.userAgent === "Cloudflare-Workers";
+if (!process.env.VERCEL && !isWorkers) {
   app.listen(PORT, () => {
     console.log(`🚀 Server running on port ${PORT}`);
   });

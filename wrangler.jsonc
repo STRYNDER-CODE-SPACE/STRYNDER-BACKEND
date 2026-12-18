@@ -1,0 +1,10 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "strynder-backend",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-25",
+  "compatibility_flags": ["nodejs_compat"],
+  "alias": { "iconv-lite": "./shims/iconv-lite.cjs" },
+  "vars": { "NODE_ENV": "production" },
+  "observability": { "enabled": true }
+}
